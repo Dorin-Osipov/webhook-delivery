@@ -1,6 +1,7 @@
-"""Local producer API and single-worker command for a shared SQLite queue."""
+"""Local producer API and webhook delivery worker."""
 import argparse
-from contextlib import closing
+import os
+from contextlib import closing, contextmanager
 from http import HTTPStatus
 import json
 import re
@@ -9,6 +10,20 @@ import time
 from wsgiref.simple_server import make_server
 
 from delivery import KeyConflict, Worker
+
+
+@contextmanager
+def open_worker(database, destination):
+    if database.startswith(("postgresql://", "postgres://")):
+        import psycopg
+        from psycopg.rows import dict_row
+        from pgqueue import PostgresWorker
+
+        with psycopg.connect(database, autocommit=True, row_factory=dict_row) as db:
+            yield PostgresWorker(db, destination)
+    else:
+        with closing(sqlite3.connect(database)) as db:
+            yield Worker(db, destination)
 
 
 def application(database, destination):
@@ -29,8 +44,8 @@ def application(database, destination):
                 payload = json.loads(env["wsgi.input"].read(int(length)).decode("utf-8"))
                 if not isinstance(payload, dict):
                     return 400, {"error": "Expected a JSON object"}
-                with closing(sqlite3.connect(database)) as db:
-                    event_id, created = Worker(db, destination).submit(key, payload)
+                with open_worker(database, destination) as worker:
+                    event_id, created = worker.submit(key, payload)
             except KeyConflict as exc:
                 return 409, {"error": str(exc)}
             except (ValueError, RecursionError):
@@ -38,8 +53,8 @@ def application(database, destination):
             return (201 if created else 200), {"id": event_id}
 
         if method == "GET" and re.fullmatch(r"/events/[^/]+", path):
-            with closing(sqlite3.connect(database)) as db:
-                result = Worker(db, destination).inspect(path.rsplit("/", 1)[1])
+            with open_worker(database, destination) as worker:
+                result = worker.inspect(path.rsplit("/", 1)[1])
             if result is not None:
                 return 200, result
         return 404, {"error": "Resource not found"}
@@ -59,12 +74,11 @@ def application(database, destination):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", choices=["serve", "work"])
-    parser.add_argument("--db", default="queue.db")
+    parser.add_argument("--db", default=os.environ.get("WEBHOOK_DATABASE", "queue.db"))
     parser.add_argument("--destination", required=True)
     parser.add_argument("--port", type=int, default=8000)
     args = parser.parse_args()
-    with closing(sqlite3.connect(args.db)) as db:
-        worker = Worker(db, args.destination)
+    with open_worker(args.db, args.destination) as worker:
         if args.mode == "serve":
             with make_server("127.0.0.1", args.port, application(args.db, args.destination)) as server:
                 server.serve_forever()

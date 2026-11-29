@@ -1,6 +1,6 @@
 # Webhook Delivery Worker
 
-What happens when a supplier is approved but the partner system is offline? This Python worker stores the notification in SQLite, retries transient failures, and records each attempt under a stable event ID.
+What happens when a supplier is approved but the partner system is offline? This Python worker stores the notification in SQLite or PostgreSQL, retries transient failures, and records each attempt under a stable event ID.
 
 ## Try a failed delivery
 
@@ -15,7 +15,7 @@ The demo starts a loopback HTTP receiver. Its first response is 503. About a sec
 
 ## Submit and inspect an event
 
-Run these commands in separate terminals from the same directory. Point both at the same SQLite file and use your receiver's URL. The API listens on localhost and assumes one trusted producer namespace. Run one worker per database.
+Run these commands in separate terminals from the same directory. Point both at the same SQLite file and use your receiver's URL. The API listens on localhost and assumes one trusted producer namespace. Run one worker per SQLite database.
 
 ```sh
 python api.py serve --db queue.db --destination http://127.0.0.1:9000/events
@@ -33,12 +33,25 @@ The first response is HTTP 201 and includes a `Location` header. A retry with th
 
 Fetch the returned location with `curl http://127.0.0.1:8000/events/EVENT_ID` (replace EVENT_ID). The response includes the current state and ordered attempts, with their start times, HTTP statuses and transport errors. An event waiting for its first attempt has an empty history.
 
+## Run multiple workers with PostgreSQL
+
+Use a separate PostgreSQL database for the shared queue. Set `WEBHOOK_DATABASE` to its connection URI in each terminal (for example, `postgresql://localhost/webhooks`). Install the driver and apply the schema once:
+
+```sh
+python -m pip install -r requirements-postgres.txt
+psql "$WEBHOOK_DATABASE" -v ON_ERROR_STOP=1 -f schema.sql
+```
+
+Start the API with `python api.py serve --destination http://127.0.0.1:9000/events`. In two more terminals run `python api.py work --destination http://127.0.0.1:9000/events` against the same database. The submission and history endpoints work as above. Existing SQLite queues stay in their original files.
+
+Workers claim due rows with `FOR UPDATE SKIP LOCKED` and commit a 30-second lease before calling the receiver. If a worker stops, another can reclaim the event once its lease expires. A new claim replaces the lease token, so a late result from the previous owner cannot change the event or its history. History records completed attempts. A crash after the receiver accepts a request can still cause a duplicate delivery with the same `Webhook-Id`.
+
 ## Delivery contract
 
 - The operator configures one destination for the queue. Keep that destination stable across restarts. Producers supply JSON payloads.
 - A 2xx response completes delivery. Network errors, HTTP 408, 429 and 5xx trigger up to two retries, after one and two seconds. Other responses end delivery immediately. Redirects are recorded as responses.
 - The worker commits the attempt and the next queue state together. If the process stops after the receiver accepts a request but before that commit, the same event can arrive again. Receivers can use the stable `Webhook-Id` to deduplicate.
-- Run one worker per database. The restart test reopens a file-backed database between attempts and verifies the receiver sees the same payload and ID.
+- Run one worker per SQLite database. The restart test reopens a file-backed database between attempts and verifies the receiver sees the same payload and ID.
 
 ## Seven-day scope
 

@@ -11,6 +11,32 @@ class KeyConflict(ValueError):
     """An idempotency key already identifies a different event payload."""
 
 
+def send(url, event):
+    transport = http.client.HTTPSConnection if url.scheme == "https" else http.client.HTTPConnection
+    connection = transport(url.hostname, url.port, timeout=3)
+    status = error = None
+    try:
+        path = (url.path or "/") + ("?" + url.query if url.query else "")
+        connection.request("POST", path, body=event["payload"].encode(),
+                           headers={"Content-Type": "application/json", "Webhook-Id": event["id"]})
+        status = connection.getresponse().status
+    except (OSError, http.client.HTTPException) as exc:
+        error = type(exc).__name__
+    finally:
+        connection.close()
+    return status, error
+
+
+def next_state(status, number):
+    retryable = status is None or status in (408, 429) or 500 <= status < 600
+    state = "failed"
+    if status is not None and 200 <= status < 300:
+        state = "delivered"
+    elif retryable and number < 3:
+        state = "pending"
+    return state
+
+
 class Worker:
     """Single-worker SQLite queue. A receiver can deduplicate by Webhook-Id."""
 
@@ -83,27 +109,9 @@ class Worker:
             (now,)).fetchone()
         if event is None:
             return None
-        url = self.destination
-        transport = http.client.HTTPSConnection if url.scheme == "https" else http.client.HTTPConnection
-        connection = transport(url.hostname, url.port, timeout=3)
-        status = error = None
-        try:
-            path = (url.path or "/") + ("?" + url.query if url.query else "")
-            connection.request("POST", path, body=event["payload"].encode(),
-                               headers={"Content-Type": "application/json", "Webhook-Id": event["id"]})
-            status = connection.getresponse().status
-        except (OSError, http.client.HTTPException) as exc:
-            error = type(exc).__name__
-        finally:
-            connection.close()
-
+        status, error = send(self.destination, event)
         number = len(self.history(event["id"])) + 1
-        retryable = status is None or status in (408, 429) or 500 <= status < 600
-        state = "failed"
-        if status is not None and 200 <= status < 300:
-            state = "delivered"
-        elif retryable and number < 3:
-            state = "pending"
+        state = next_state(status, number)
         with self.db:
             self.db.execute("INSERT INTO attempts VALUES (?,?,?,?,?)",
                             (event["id"], number, now, status, error))
