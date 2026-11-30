@@ -7,7 +7,8 @@ from delivery import KeyConflict, next_state, send
 
 
 class PostgresWorker:
-    def __init__(self, db, destination):
+    def __init__(self, db, destination, *, signing_key=None):
+        self.signing_key = signing_key
         self.db = db
         self.destination = urlsplit(destination)
         if self.destination.scheme not in {"http", "https"} or not self.destination.hostname:
@@ -79,6 +80,6 @@ class PostgresWorker:
         event = self.claim()
         if event is None:
             return None
-        status, error = send(self.destination, event)
+        status, error = send(self.destination, event, self.signing_key)
         self.finish(event, status, error)
         return event["id"]
