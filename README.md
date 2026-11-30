@@ -46,6 +46,20 @@ Start the API with `python api.py serve --destination http://127.0.0.1:9000/even
 
 Workers claim due rows with `FOR UPDATE SKIP LOCKED` and commit a 30-second lease before calling the receiver. If a worker stops, another can reclaim the event once its lease expires. A new claim replaces the lease token, so a late result from the previous owner cannot change the event or its history. History records completed attempts. A crash after the receiver accepts a request can still cause a duplicate delivery with the same `Webhook-Id`.
 
+## Signed deliveries
+
+Run `python demo.py` to see a receiver verify both a failed delivery and its successful retry using a temporary shared key.
+
+To enable signing on a worker, generate a key once and securely provision the same value to the receiver and every worker for that destination. For a local worker shell:
+
+```sh
+export WEBHOOK_SIGNING_SECRET="$(python -c 'import secrets, base64; print(base64.b64encode(secrets.token_bytes(32)).decode())')"
+```
+
+Each send includes `Webhook-Id`, `Webhook-Timestamp` (Unix seconds) and `Webhook-Signature`. The signature is `v1,` followed by base64-encoded HMAC-SHA256 over the ID, a dot, timestamp, another dot and the exact request body bytes. The worker timestamps each attempt and retains the event ID across retries. Unset the variable for legacy unsigned destinations. An empty or invalid configured key stops worker startup.
+
+The [example receiver](demo.py) calls `verified(key, headers, raw_body)` before parsing JSON. Decode the configured secret with `decode_secret` and pass HTTP headers with case-insensitive lookup. Verification accepts timestamps within five minutes in either direction. A valid request can repeat during that window. Before applying a business action, receivers should record the event ID atomically with that action to handle duplicates.
+
 ## Delivery contract
 
 - The operator configures one destination for the queue. Keep that destination stable across restarts. Producers supply JSON payloads.

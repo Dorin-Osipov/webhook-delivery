@@ -10,20 +10,21 @@ import time
 from wsgiref.simple_server import make_server
 
 from delivery import KeyConflict, Worker
+from signing import decode_secret
 
 
 @contextmanager
-def open_worker(database, destination):
+def open_worker(database, destination, *, signing_key=None):
     if database.startswith(("postgresql://", "postgres://")):
         import psycopg
         from psycopg.rows import dict_row
         from pgqueue import PostgresWorker
 
         with psycopg.connect(database, autocommit=True, row_factory=dict_row) as db:
-            yield PostgresWorker(db, destination)
+            yield PostgresWorker(db, destination, signing_key=signing_key)
     else:
         with closing(sqlite3.connect(database)) as db:
-            yield Worker(db, destination)
+            yield Worker(db, destination, signing_key=signing_key)
 
 
 def application(database, destination):
@@ -78,7 +79,13 @@ def main():
     parser.add_argument("--destination", required=True)
     parser.add_argument("--port", type=int, default=8000)
     args = parser.parse_args()
-    with open_worker(args.db, args.destination) as worker:
+    key = None
+    if args.mode == "work" and "WEBHOOK_SIGNING_SECRET" in os.environ:
+        try:
+            key = decode_secret(os.environ["WEBHOOK_SIGNING_SECRET"])
+        except ValueError as exc:
+            parser.error(str(exc))
+    with open_worker(args.db, args.destination, signing_key=key) as worker:
         if args.mode == "serve":
             with make_server("127.0.0.1", args.port, application(args.db, args.destination)) as server:
                 server.serve_forever()

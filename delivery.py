@@ -6,19 +6,26 @@ import time
 from urllib.parse import urlsplit
 from uuid import uuid4
 
+from signing import signature
+
 
 class KeyConflict(ValueError):
     """An idempotency key already identifies a different event payload."""
 
 
-def send(url, event):
+def send(url, event, signing_key=None):
     transport = http.client.HTTPSConnection if url.scheme == "https" else http.client.HTTPConnection
     connection = transport(url.hostname, url.port, timeout=3)
     status = error = None
     try:
         path = (url.path or "/") + ("?" + url.query if url.query else "")
-        connection.request("POST", path, body=event["payload"].encode(),
-                           headers={"Content-Type": "application/json", "Webhook-Id": event["id"]})
+        body = event["payload"].encode("utf-8")
+        headers = {"Content-Type": "application/json", "Webhook-Id": event["id"]}
+        if signing_key is not None:
+            timestamp = str(int(time.time()))
+            headers["Webhook-Timestamp"] = timestamp
+            headers["Webhook-Signature"] = signature(signing_key, event["id"], timestamp, body)
+        connection.request("POST", path, body=body, headers=headers)
         status = connection.getresponse().status
     except (OSError, http.client.HTTPException) as exc:
         error = type(exc).__name__
@@ -40,7 +47,8 @@ def next_state(status, number):
 class Worker:
     """Single-worker SQLite queue. A receiver can deduplicate by Webhook-Id."""
 
-    def __init__(self, db, destination):
+    def __init__(self, db, destination, *, signing_key=None):
+        self.signing_key = signing_key
         self.db = db
         self.destination = urlsplit(destination)
         if self.destination.scheme not in {"http", "https"} or not self.destination.hostname:
@@ -109,7 +117,7 @@ class Worker:
             (now,)).fetchone()
         if event is None:
             return None
-        status, error = send(self.destination, event)
+        status, error = send(self.destination, event, self.signing_key)
         number = len(self.history(event["id"])) + 1
         state = next_state(status, number)
         with self.db:
