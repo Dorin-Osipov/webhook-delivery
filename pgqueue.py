@@ -43,6 +43,18 @@ class PostgresWorker:
             ]}
         return None
 
+    def replay(self, event_id, after_attempt):
+        with self.db.transaction():
+            updated = self.db.execute("""
+                UPDATE events SET state='pending', available_at=clock_timestamp()
+                WHERE id=%s AND state='failed' AND completed_attempts=%s
+                RETURNING id
+            """, (event_id, after_attempt))
+            if updated.fetchone() is None:
+                return False
+            self.db.execute("INSERT INTO replays VALUES (%s,%s)", (event_id, after_attempt))
+        return True
+
     def claim(self):
         # Autocommit releases the row lock before the outbound HTTP request.
         return self.db.execute("""
@@ -55,19 +67,21 @@ class PostgresWorker:
                 available_at=clock_timestamp() + interval '30 seconds'
             FROM candidate c WHERE e.id=c.id
             RETURNING e.id, e.payload, e.lease_token, e.completed_attempts,
+                      (SELECT COALESCE(MAX(after_attempt),0) FROM replays WHERE event=e.id) AS baseline,
                       extract(epoch FROM clock_timestamp())::double precision AS started
         """, (str(uuid4()),)).fetchone()
 
     def finish(self, event, status, error):
         number = event["completed_attempts"] + 1
-        state = next_state(status, number)
+        cycle_attempt = number - event["baseline"]
+        state = next_state(status, cycle_attempt)
         with self.db.transaction():
             updated = self.db.execute("""
                 UPDATE events SET state=%s, completed_attempts=%s, lease_token=NULL,
                     available_at=clock_timestamp() + %s * interval '1 second'
                 WHERE id=%s AND lease_token=%s
                 RETURNING id
-            """, (state, number, 2 ** (number - 1), event["id"], event["lease_token"]))
+            """, (state, number, 2 ** (cycle_attempt - 1), event["id"], event["lease_token"]))
             if updated.fetchone() is None:
                 return False
             self.db.execute("""

@@ -67,6 +67,23 @@ The [example receiver](demo.py) calls `verified(key, headers, raw_body)` before 
 - The worker commits the attempt and the next queue state together. If the process stops after the receiver accepts a request but before that commit, the same event can arrive again. Receivers can use the stable `Webhook-Id` to deduplicate.
 - Run one worker per SQLite database. The restart test reopens a file-backed database between attempts and verifies the receiver sees the same payload and ID.
 
+## Inspect and replay a failed delivery
+
+List the 50 most recent terminal failures in the operator CLI. Each entry includes the event ID, last attempt number, start time and HTTP status or transport error.
+
+```sh
+python api.py failures --db queue.db
+python api.py replay --db queue.db --event EVENT_ID --after-attempt 3
+```
+
+Replace the ID and attempt number with the values you inspected. The command atomically requeues one event only if it is still failed at that attempt. Repeating a stale command exits with status 1. Replay preserves the payload, event ID and previous attempts and starts a fresh retry budget. The delivery worker uses its configured destination and signing key. With PostgreSQL, reapply `schema.sql` before upgrading, set `WEBHOOK_DATABASE` and omit `--db`.
+
+## Measure backlog and recovery
+
+`GET /metrics` returns one JSON snapshot of pending, delivered and failed event counts, completed attempts and accepted manual replays. Pending includes delayed retries and active PostgreSQL leases. Counts describe the events and history retained in this database.
+
+Run `python backlog.py` to reproduce a 12-event backlog using an isolated SQLite queue and a real loopback HTTP receiver. Three events fail on the first drain. After replay, one receives a transient 503 before succeeding. The experiment checks every snapshot, ending with 12 delivered events, 16 completed attempts and three manual replays. It advances the worker clock for backoff and measures counts rather than throughput.
+
 ## Seven-day scope
 
 1. Durable single-worker delivery with a real failure and retry demo.

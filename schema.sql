@@ -18,4 +18,9 @@ CREATE TABLE IF NOT EXISTS attempts (
     error text,
     PRIMARY KEY (event, number)
 );
+CREATE TABLE IF NOT EXISTS replays (
+    event TEXT NOT NULL REFERENCES events(id),
+    after_attempt INTEGER NOT NULL,
+    PRIMARY KEY (event, after_attempt)
+);
 COMMIT;
