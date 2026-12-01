@@ -10,6 +10,7 @@ import time
 from wsgiref.simple_server import make_server
 
 from delivery import KeyConflict, Worker
+from operations import failures, metrics
 from signing import decode_secret
 
 
@@ -53,6 +54,10 @@ def application(database, destination):
                 return 400, {"error": "Expected a valid UTF-8 JSON object"}
             return (201 if created else 200), {"id": event_id}
 
+        if method == "GET" and path == "/metrics":
+            with open_worker(database, destination) as worker:
+                return 200, metrics(worker.db)
+
         if method == "GET" and re.fullmatch(r"/events/[^/]+", path):
             with open_worker(database, destination) as worker:
                 result = worker.inspect(path.rsplit("/", 1)[1])
@@ -74,18 +79,33 @@ def application(database, destination):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=["serve", "work"])
+    parser.add_argument("mode", choices=["serve", "work", "failures", "replay"])
     parser.add_argument("--db", default=os.environ.get("WEBHOOK_DATABASE", "queue.db"))
-    parser.add_argument("--destination", required=True)
+    parser.add_argument("--destination")
+    parser.add_argument("--event")
+    parser.add_argument("--after-attempt", type=int)
     parser.add_argument("--port", type=int, default=8000)
     args = parser.parse_args()
+    if args.mode in ("serve", "work") and not args.destination:
+        parser.error("--destination is required for serve and work")
+    if args.mode == "replay" and not (args.event and args.after_attempt and args.after_attempt > 0):
+        parser.error("replay requires --event and a positive --after-attempt")
     key = None
     if args.mode == "work" and "WEBHOOK_SIGNING_SECRET" in os.environ:
         try:
             key = decode_secret(os.environ["WEBHOOK_SIGNING_SECRET"])
         except ValueError as exc:
             parser.error(str(exc))
-    with open_worker(args.db, args.destination, signing_key=key) as worker:
+    # Inspection and replay only access the queue. Delivery uses the worker's configured URL.
+    with open_worker(args.db, args.destination or "http://localhost", signing_key=key) as worker:
+        if args.mode == "failures":
+            print(json.dumps(failures(worker.db), indent=2))
+            return
+        if args.mode == "replay":
+            if not worker.replay(args.event, args.after_attempt):
+                parser.exit(1, "Event is not failed at the specified attempt.\n")
+            print(json.dumps({"id": args.event, "replayed_after": args.after_attempt}))
+            return
         if args.mode == "serve":
             with make_server("127.0.0.1", args.port, application(args.db, args.destination)) as server:
                 server.serve_forever()

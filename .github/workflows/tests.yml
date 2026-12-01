@@ -15,6 +15,7 @@ jobs:
           python-version: ${{ matrix.python }}
       - run: python -m unittest -v
       - run: python demo.py
+      - run: python backlog.py
 
   postgres:
     runs-on: ubuntu-latest

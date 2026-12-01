@@ -67,6 +67,11 @@ class Worker:
                 started REAL NOT NULL, status INTEGER, error TEXT,
                 PRIMARY KEY (event, number)
             );
+            CREATE TABLE IF NOT EXISTS replays (
+                event TEXT NOT NULL REFERENCES events(id),
+                after_attempt INTEGER NOT NULL,
+                PRIMARY KEY (event, after_attempt)
+            );
         """)
 
     def enqueue(self, payload):
@@ -104,6 +109,18 @@ class Worker:
                 return None
             return {"id": event_id, "state": row["state"], "attempts": self.history(event_id)}
 
+    def replay(self, event_id, after_attempt):
+        with self.db:
+            updated = self.db.execute("""
+                UPDATE events SET state='pending', due=?
+                WHERE id=? AND state='failed'
+                  AND (SELECT MAX(number) FROM attempts WHERE event=events.id)=?
+            """, (time.time(), event_id, after_attempt))
+            if updated.rowcount != 1:
+                return False
+            self.db.execute("INSERT INTO replays VALUES (?,?)", (event_id, after_attempt))
+        return True
+
     def history(self, event_id):
         return [dict(row) for row in self.db.execute(
             "SELECT number, started, status, error FROM attempts WHERE event=? ORDER BY number",
@@ -119,10 +136,13 @@ class Worker:
             return None
         status, error = send(self.destination, event, self.signing_key)
         number = len(self.history(event["id"])) + 1
-        state = next_state(status, number)
+        baseline = self.db.execute("SELECT COALESCE(MAX(after_attempt),0) FROM replays WHERE event=?",
+                                   (event["id"],)).fetchone()[0]
+        cycle_attempt = number - baseline
+        state = next_state(status, cycle_attempt)
         with self.db:
             self.db.execute("INSERT INTO attempts VALUES (?,?,?,?,?)",
                             (event["id"], number, now, status, error))
             self.db.execute("UPDATE events SET state=?, due=? WHERE id=?",
-                            (state, max(time.time(), now) + 2 ** (number - 1), event["id"]))
+                            (state, max(time.time(), now) + 2 ** (cycle_attempt - 1), event["id"]))
         return event["id"]

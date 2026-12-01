@@ -69,3 +69,22 @@ class PostgresTests(unittest.TestCase):
         result = self.worker.inspect(event)
         self.assertEqual(result["state"], "delivered")
         self.assertEqual([a["status"] for a in result["attempts"]], [503, 204])
+
+    def test_replay_is_guarded_and_resets_retry_budget(self):
+        from operations import failures, metrics
+        event, _ = self.worker.submit("failed", {})
+        def finish(status):
+            self.worker.db.execute("UPDATE events SET available_at=now() WHERE id=%s", (event,))
+            self.assertTrue(self.worker.finish(self.worker.claim(), status, None))
+
+        for _ in range(3):
+            finish(503)
+        self.assertEqual(failures(self.worker.db)[0]["attempt"], 3)
+        self.assertFalse(self.worker.replay(event, 2))
+        self.assertTrue(self.worker.replay(event, 3))
+        self.assertFalse(self.worker.replay(event, 3))
+        finish(503)
+        finish(204)
+        self.assertEqual(metrics(self.worker.db), dict(pending=0, delivered=1, failed=0,
+                                                      attempts=5, replays=1))
+        self.assertEqual([a["number"] for a in self.worker.inspect(event)["attempts"]], list(range(1, 6)))

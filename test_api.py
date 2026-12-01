@@ -1,6 +1,8 @@
 import http.client
 import json
 import sqlite3
+import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -75,3 +77,21 @@ class ProducerTests(unittest.TestCase):
         self.assertEqual(sum(created for _, created in receipts), 1)
         with closing(sqlite3.connect(self.path)) as db:
             self.assertEqual(db.execute("SELECT COUNT(*) FROM events").fetchone()[0], 1)
+
+    def test_operator_replay_and_http_metrics(self):
+        _, receipt = self.request("POST", "/events", "{}")
+        event = receipt["id"]
+        with receiver([400, 204]) as (url, received), closing(sqlite3.connect(self.path)) as db:
+            worker = Worker(db, url)
+            worker.run_one()
+            cli = [sys.executable, str(Path(__file__).with_name("api.py"))]
+            result = subprocess.check_output([*cli, "failures", "--db", self.path])
+            failure, = json.loads(result)
+            self.assertEqual((failure["id"], failure["status"], failure["attempt"]), (event, 400, 1))
+            replay = [*cli, "replay", "--db", self.path, "--event", event, "--after-attempt", "1"]
+            subprocess.run(replay, check=True, capture_output=True)
+            self.assertEqual(subprocess.run(replay, capture_output=True).returncode, 1)
+            worker.run_one()
+            self.assertEqual(received, [(event, {}), (event, {})])
+        self.assertEqual(self.request("GET", "/metrics"),
+                         (200, dict(pending=0, delivered=1, failed=0, attempts=2, replays=1)))
