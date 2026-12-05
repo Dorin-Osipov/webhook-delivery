@@ -2,6 +2,21 @@
 
 What happens when a supplier is approved but the partner system is offline? This Python worker stores the notification in SQLite or PostgreSQL, retries transient failures, and records each attempt under a stable event ID.
 
+## Docker Compose quickstart
+
+From the repository root, run:
+
+```sh
+docker compose up --build --wait
+docker compose exec -T api python walkthrough.py
+```
+
+The stack starts the producer API, PostgreSQL 16, a delivery worker and a test receiver. The walkthrough submits one event twice using the same producer key. For that event the receiver verifies each signature and returns three HTTP 503 responses. The script inspects the failed event, replays it through the operator CLI and checks that attempt four succeeded with HTTP 204 under the original event ID.
+
+Each run creates a fresh event. Inspect its history at `http://127.0.0.1:8000/events/EVENT_ID` or view totals at `http://127.0.0.1:8000/metrics`. Totals include previous runs. Only the API port is published, on localhost. The database credentials and signing key bundled with Compose are for this local demo.
+
+Stop the stack with `docker compose down`. Its named volume retains the queue and attempt history.
+
 ## Try a failed delivery
 
 With Python 3.11+ run:
