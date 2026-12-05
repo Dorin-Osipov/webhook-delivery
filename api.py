@@ -84,6 +84,7 @@ def main():
     parser.add_argument("--destination")
     parser.add_argument("--event")
     parser.add_argument("--after-attempt", type=int)
+    parser.add_argument("--bind", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8000)
     args = parser.parse_args()
     if args.mode in ("serve", "work") and not args.destination:
@@ -107,7 +108,7 @@ def main():
             print(json.dumps({"id": args.event, "replayed_after": args.after_attempt}))
             return
         if args.mode == "serve":
-            with make_server("127.0.0.1", args.port, application(args.db, args.destination)) as server:
+            with make_server(args.bind, args.port, application(args.db, args.destination)) as server:
                 server.serve_forever()
         else:
             while True:

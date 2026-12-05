@@ -1,0 +1,53 @@
+x-app: &app
+  build: .
+  environment: &database
+    WEBHOOK_DATABASE: postgresql://demo:demo@db:5432/webhooks
+
+services:
+  db:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: demo
+      POSTGRES_PASSWORD: demo
+      POSTGRES_DB: webhooks
+    volumes:
+      - queue:/var/lib/postgresql/data
+      - ./schema.sql:/docker-entrypoint-initdb.d/001-schema.sql:ro
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "demo", "-d", "webhooks"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+  api:
+    <<: *app
+    command: ["python", "api.py", "serve", "--bind", "0.0.0.0", "--destination", "http://receiver:9000/events"]
+    ports: ["127.0.0.1:8000:8000"]
+    depends_on:
+      db: {condition: service_healthy}
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/metrics', timeout=2).close()"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+  receiver:
+    <<: *app
+    command: ["python", "compose_receiver.py"]
+    environment:
+      WEBHOOK_SIGNING_SECRET: &demo_key "bG9jYWwtZGVtby1rZXktZm9yLXNpZ25lZC13ZWJob29rcy0xMjM="
+    healthcheck:
+      test: ["CMD", "python", "-c", "import socket; socket.create_connection(('localhost',9000),2).close()"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+  worker:
+    <<: *app
+    command: ["python", "api.py", "work", "--destination", "http://receiver:9000/events"]
+    environment:
+      <<: *database
+      WEBHOOK_SIGNING_SECRET: *demo_key
+    depends_on:
+      db: {condition: service_healthy}
+      receiver: {condition: service_healthy}
+
+volumes:
+  queue:
